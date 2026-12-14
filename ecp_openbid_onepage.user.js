@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ECP 开标记录 · 单页全显 + 复制明细
 // @namespace    local.ecp.openbid
-// @version      4.5
-// @description  国网 ECP 2.0 开标记录表：单页全显全部开标明细 + 复制（含表头 TSV）。优先通过 DevExtreme 实例将分页大小设为 300 条/页；若拿不到组件实例（ECP 现状），自动改用“逐页收集全部明细 + 注入完整表格”兜底，收集完成后彻底停止遍历。v4.5 修复两处问题：① 去掉“前5列签名”误杀式去重（导致缺明细），改整行级安全去重；② 不再隐藏原网格，原网页分页条保持可见。支持 GitHub 自动更新。纯浏览器本地展示增强，只读、不提交、不改服务端数据。
+// @version      4.6
+// @description  国网 ECP 2.0 开标记录表：单页全显全部开标明细 + 复制（含表头 TSV）。优先通过 DevExtreme 实例将分页大小设为 300 条/页；若拿不到组件实例（ECP 现状），自动改用“逐页收集全部明细 + 注入完整表格”兜底，收集完成后彻底停止遍历。v4.5 修复去重误杀与分页条可见性；v4.6 修复：① 工具条版本号按 @version 动态显示（不再固定写 v4）；② 原网页本来就是单页时不重复注入第二张表（消除上下两份列表）；③ 多页收集时只隐藏原网格主体、保留分页条，做到“一屏只有一张表”。纯浏览器本地展示增强，只读、不提交、不改服务端数据。
 // @author       JIUYF
 // @match        https://ecp.sgcc.com.cn/ecp2.0/purchase_ext/*
 // @run-at       document-idle
@@ -22,12 +22,14 @@
    * 注意：@grant none 时脚本运行在页面上下文，window 标记可跨实例共享。
    * ============================================================ */
   var CTRL_KEY = '__ECP_OPENBID_CTRL__';
-  var VERSION = 4.5;
+  var VERSION = 4.6;
+  var VER_LABEL = 'v' + VERSION;                 // 工具条/诊断统一取这里，避免版本号写死
   var BAR_ATTR = 'data-ecp-openbid-bar';
+  var BAR_VAL = 'v' + String(VERSION).replace(/\D/g, '');  // 本版工具条标记，v4.5 的 v4 不会再被误认
 
   var prev = window[CTRL_KEY];
-  if (prev && prev.version >= VERSION) return;               // 已有 v4.2 在跑，本实例直接退出
-  if (document.querySelector('[' + BAR_ATTR + '="v4"]')) return; // DOM 兜底
+  if (prev && prev.version >= VERSION) return;               // 已有同版或更高版在跑，本实例直接退出
+  if (document.querySelector('[' + BAR_ATTR + '="' + BAR_VAL + '"]')) return; // DOM 兜底
   if (prev && typeof prev.destroy === 'function') {
     try { prev.destroy(); } catch (e) {}                    // 让更低版本交出控制权
   }
@@ -39,7 +41,7 @@
     var changed = false;
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
-      if (el.getAttribute(BAR_ATTR) === 'v4') continue;
+      if (el.getAttribute(BAR_ATTR) === BAR_VAL) continue;
       if (el.getAttribute('data-ecp-legacy-hidden') !== '1') {
         el.style.display = 'none';
         el.setAttribute('data-ecp-legacy-hidden', '1');
@@ -72,12 +74,13 @@
     instDiag: '',       // 组件实例探测诊断，便于排查拿不到实例的问题
     merged: false,      // 是否已单页全显完成（完成后彻底停止，杜绝遍历）
     mergedRows: null,   // 收集到的全部明细行，供复制使用
-    mergedHeads: null   // 对应的表头
+    mergedHeads: null,  // 对应的表头
+    hiddenGrid: null    // v4.6：多页收集时被隐藏的原网格主体，重新应用/切分标时恢复
   };
 
   function log() {
     if (!CFG.debug) return;
-    console.log.apply(console, ['[ECP 明细增强 v4]'].concat([].slice.call(arguments)));
+    console.log.apply(console, ['[ECP 明细增强 ' + VER_LABEL + ']'].concat([].slice.call(arguments)));
   }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   function clean(v) {
@@ -517,9 +520,49 @@
     });
   }
 
+  // v4.6：只收起原网格的「表头区 + 数据区」，分页条(.dx-datagrid-pager)保持可见可点。
+  // 这样既不会重演 v4 早期“连分页条一起隐藏”的问题，也不像 v4.5 那样上下各摆一张表。
+  function hideGrid(target) {
+    if (!target || !target.table) return null;
+    var rootEl = (target.root && target.root.closest) ? (target.root.closest('.dx-datagrid') || target.root) : target.root;
+    var hidden = [];
+    if (rootEl) {
+      var parts = rootEl.querySelectorAll('.dx-datagrid-headers, .dx-datagrid-rowsview');
+      for (var i = 0; i < parts.length; i++) {
+        if (target.pager && parts[i].contains(target.pager)) continue;   // 绝不动分页条
+        parts[i].setAttribute('data-ecp-grid-hidden', '1');
+        parts[i].style.display = 'none';
+        hidden.push(parts[i]);
+      }
+    }
+    if (!hidden.length) {
+      // 兜底：爬到「再上一层就会把分页条也包进去」的位置整块收起
+      var node = target.table, guard = 0;
+      while (node.parentElement && guard++ < 12) {
+        var p = node.parentElement;
+        if (target.pager && p.contains(target.pager)) break;
+        node = p;
+      }
+      if (node && node !== document.body) {
+        node.setAttribute('data-ecp-grid-hidden', '1');
+        node.style.display = 'none';
+        hidden.push(node);
+      }
+    }
+    state.hiddenGrid = hidden;
+    return hidden;
+  }
+  function restoreGrid() {
+    var nodes = document.querySelectorAll('[data-ecp-grid-hidden="1"]');
+    for (var i = 0; i < nodes.length; i++) {
+      nodes[i].style.display = '';
+      nodes[i].removeAttribute('data-ecp-grid-hidden');
+    }
+    state.hiddenGrid = null;
+  }
+
   // 把收集到的全部明细渲染成一张干净的原生表格（不碰 DevExtreme 内部样式，避免黑条）。
-  // 关键修正（v4.5）：【不再隐藏原网格】，原网页分页条保持可见、可点；完整表格插入到
-  // 原网格之前，作为“单页全显”的明细视图。复制按钮直接读这张表的数据。
+  // v4.5：不再隐藏原网格；v4.6：注入后只隐藏原网格主体、保留分页条，避免上下两份列表。
   function renderFullTable(target, rows, heads, info) {
     var box = document.createElement('div');
     box.className = 'ecp-full-table-box';
@@ -527,7 +570,7 @@
     box.style.cssText = 'margin:8px 0;max-height:75vh;overflow:auto;border:1px solid #d7e0de;border-radius:4px;background:#fff;';
     var cap = document.createElement('div');
     cap.style.cssText = 'padding:8px 12px;background:#e8f5f2;color:#0b6b63;font:13px/1.5 "Microsoft YaHei",sans-serif;border-bottom:1px solid #d7e0de;';
-    cap.textContent = '全部明细（单页全显 · 共 ' + rows.length + ' 条；原网页分页条已保留在下方）';
+    cap.textContent = '全部明细（单页全显 · 共 ' + rows.length + ' 条；原网格已收起，下方分页条保留可继续翻页核对）';
     box.appendChild(cap);
     var table = document.createElement('table');
     table.style.cssText = 'border-collapse:collapse;width:100%;font:13px/1.5 "Microsoft YaHei",sans-serif;';
@@ -554,9 +597,10 @@
     }
     table.appendChild(tb);
     box.appendChild(table);
-    // 注意：故意不隐藏原网格 —— 保留原网页分页条
+    // v4.6：插在 host 之前，同时收起原网格主体（分页条不动）
     var host = (target.root && target.root.parentNode) ? target.root : (target.table && target.table.parentNode);
     if (host && host.parentNode) host.parentNode.insertBefore(box, host);
+    state.hiddenGrid = hideGrid(target);
   }
 
   /* ---------- 工具条 ---------- */
@@ -585,7 +629,7 @@
   function ensureBar(target) {
     if (state.bar && state.bar.wrap && state.bar.wrap.isConnected) return state.bar;
     // 清掉本版本遗留的重复工具条，保证页面上永远只有一条
-    var mine = document.querySelectorAll('[' + BAR_ATTR + '="v4"]');
+    var mine = document.querySelectorAll('[' + BAR_ATTR + '="' + BAR_VAL + '"]');
     for (var i = 0; i < mine.length; i++) {
       if (mine[i].parentNode) mine[i].parentNode.removeChild(mine[i]);
     }
@@ -595,7 +639,7 @@
 
     var wrap = document.createElement('div');
     wrap.className = 'ecp-ka-bar';
-    wrap.setAttribute(BAR_ATTR, 'v4');
+    wrap.setAttribute(BAR_ATTR, BAR_VAL);
     wrap.style.cssText = [
       'display:flex', 'align-items:center', 'gap:10px', 'flex-wrap:wrap',
       'margin:8px 0', 'padding:8px 12px', 'background:#fff',
@@ -605,7 +649,7 @@
     ].join(';');
 
     var tag = document.createElement('span');
-    tag.textContent = 'ECP 明细增强 v4';
+    tag.textContent = 'ECP 明细增强 ' + VER_LABEL;
     tag.title = '作者：JIUYF · 开源仓库：https://github.com/zy-cs/ECP-ETP · 已启用 GitHub 自动更新';
     tag.style.cssText = 'color:#009688;font-weight:600;white-space:nowrap;';
 
@@ -684,6 +728,7 @@
       // 先移除旧的全表、恢复原始网格显示，再重新收集
       var old = document.querySelectorAll('[' + BAR_ATTR + '="full"]');
       for (var i = 0; i < old.length; i++) if (old[i].parentNode) old[i].parentNode.removeChild(old[i]);
+      restoreGrid();
       if (target && target.root) target.root.style.display = '';
       state.merged = false; state.applied = false; state.tries = 0;
       run(true);
@@ -705,11 +750,11 @@
     var cur = findTarget();
     var domRows = cur ? readRows(cur.table).length : 0;
     var lines = [
-      'ECP 明细增强 v4 诊断',
+      'ECP 明细增强 ' + VER_LABEL + ' 诊断',
       '时间: ' + new Date().toLocaleString('zh-CN'),
       'hash: ' + location.hash,
       '全局单例版本: ' + (window[CTRL_KEY] ? window[CTRL_KEY].version : '未注册'),
-      '页面 v4 工具条数: ' + document.querySelectorAll('[' + BAR_ATTR + '="v4"]').length,
+      '页面 ' + VER_LABEL + ' 工具条数: ' + document.querySelectorAll('[' + BAR_ATTR + '="' + BAR_VAL + '"]').length,
       '页面旧工具条数(已隐藏): ' + document.querySelectorAll('[data-ecp-legacy-hidden="1"]').length,
       'window.DevExpress: ' + (DX ? '有' : '无'),
       'window.jQuery: ' + (JQ ? '有' : '无'),
@@ -749,7 +794,7 @@
           hint = document.createElement('div');
           hint.className = 'ecp-ka-hint';
           hint.style.cssText = 'margin:8px;padding:8px 12px;background:#fff8e6;border:1px solid #efd9a8;border-radius:4px;font:13px "Microsoft YaHei",sans-serif;color:#854f0b;';
-          hint.textContent = 'ECP 明细增强 v4 已注入，暂未识别到开标记录表格。加载完成后自动生效，或点「诊断信息」发我。';
+          hint.textContent = 'ECP 明细增强 ' + VER_LABEL + ' 已注入，暂未识别到开标记录表格。加载完成后自动生效，或点「诊断信息」发我。';
           var body = document.querySelector('.body') || document.body;
           body.insertBefore(hint, body.firstChild);
         }
@@ -793,6 +838,33 @@
       return;
     }
 
+    // 方案B0（v4.6）：原网页本来就是 1 页 → 现有表格已经“单页全显”，
+    // 只登记数据供复制，绝不再注入第二张表（消除上下两份重复列表）。
+    if (info0.pages <= 1) {
+      waitStable(target).then(function (stable) {
+        var cur = findTarget() || stable;
+        var rows = readRows(cur.table);
+        if (!rows.length) {
+          state.busy = false; state.merged = false; state.applied = false;
+          bar.setStatus('暂未读到明细行，稍后自动重试…', false); return;
+        }
+        var heads = deriveHeads(rows, cur.root);
+        var info = pagerInfo(cur.pager);
+        state.lastInfo = info;
+        bar.rows = rows; bar.heads = heads;
+        state.merged = true; state.applied = true;
+        state.mergedRows = rows; state.mergedHeads = heads;
+        bar.setOrigin(info, rows.length);
+        bar.setStatus('原网页已是单页全显（' + rows.length + ' 行，无需二次渲染）· 点「复制全部明细」', true);
+        buildDiag(cur, '方案=B0(原页即单页) rows=' + rows.length + ' total=' + info.total);
+        state.busy = false;
+      }).catch(function (e) {
+        state.busy = false; state.merged = false; state.applied = false;
+        bar.setStatus('读取失败：' + (e && e.message ? e.message : e) + '（点「重新应用」）', false);
+      });
+      return;
+    }
+
     // 方案B（有界遍历一次）：拿不到实例（ECP 现状）→ 逐页收集全部明细，注入完整表格后停止
     bar.setStatus('正在逐页收集全部明细（共' + (info0.total || '?') + '条）…');
     waitStable(target).then(function () { return collectAll(target); }).then(function (rows) {
@@ -802,14 +874,13 @@
       }
       var info = pagerInfo(target.pager);
       var heads = deriveHeads(rows, target.root);
-      renderFullTable(target, rows, heads, info);
+      renderFullTable(target, rows, heads, info);      // 内部会收起原网格主体、保留分页条
       state.lastInfo = info;
       state.merged = true; state.applied = true;
       state.mergedRows = rows; state.mergedHeads = heads;
       bar.setOrigin(info, rows.length);
-      bar.setStatus('已单页全显 ' + rows.length + ' 行（全部收集）· 点「复制全部明细」', true);
+      bar.setStatus('已单页全显 ' + rows.length + ' 行（原网格已收起，分页条保留）· 点「复制全部明细」', true);
       buildDiag(target, '方案=B(翻页收集) 收集=' + rows.length + ' total=' + info.total);
-      ensurePageOne(target.pager, target);   // 顺手把原网格拨回第 1 页，分页条更好看
       state.busy = false;
     }).catch(function (e) {
       state.busy = false; state.merged = false; state.applied = false;
@@ -841,6 +912,10 @@
   window.addEventListener('hashchange', function () {
     state.applied = false; state.merged = false;   // 切换分标：重置守卫，新明细表重新收集/设置
     state.tries = 0;
+    // v4.6：切分标前先清掉上一张注入表、恢复原网格，避免多张表叠在一起
+    var old = document.querySelectorAll('[' + BAR_ATTR + '="full"]');
+    for (var i = 0; i < old.length; i++) if (old[i].parentNode) old[i].parentNode.removeChild(old[i]);
+    restoreGrid();
     schedule(900);
   });
 
@@ -853,11 +928,14 @@
       if (state.bar && state.bar.wrap && state.bar.wrap.parentNode) {
         state.bar.wrap.parentNode.removeChild(state.bar.wrap);
       }
+      var old = document.querySelectorAll('[' + BAR_ATTR + '="full"]');
+      for (var i = 0; i < old.length; i++) if (old[i].parentNode) old[i].parentNode.removeChild(old[i]);
+      restoreGrid();
       restorePagers();
     }
   };
   window[CTRL_KEY] = ctrl;
 
   schedule(700);
-  log('v4 已注入, hash =', location.hash);
+  log(VER_LABEL + ' 已注入, hash =', location.hash);
 })();
